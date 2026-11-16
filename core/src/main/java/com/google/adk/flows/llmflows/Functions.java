@@ -50,7 +50,6 @@ import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.FunctionResponsePart;
 import com.google.genai.types.Part;
-import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
@@ -867,9 +866,9 @@ public final class Functions {
 
   private static Maybe<Map<String, Object>> callTool(
       BaseTool tool, Map<String, Object> args, ToolContext toolContext) {
+    // The tool span records the failure once, through Instrumentation.ToolExecution.
     return tool.runAsync(args, toolContext)
         .toMaybe()
-        .doOnError(t -> Span.current().recordException(t))
         .onErrorResumeNext(e ->
             Maybe.error(
                 // A child node's wait signal is an Error that must reach the flow unwrapped.

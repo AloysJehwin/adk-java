@@ -20,8 +20,8 @@ import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.events.Event;
 import com.google.adk.tools.BaseTool;
+import com.google.adk.workflow.NodeRunner;
 import io.opentelemetry.api.trace.Span;
-import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -126,9 +126,12 @@ public final class Instrumentation {
      * @param caughtError The throwable caught during execution.
      */
     public void setError(Throwable caughtError) {
+      // A node waiting on the user pauses its callers rather than failing them.
+      if (NodeRunner.isWaitSignal(caughtError)) {
+        return;
+      }
       this.caughtError = caughtError;
-      span.recordException(caughtError);
-      span.setStatus(StatusCode.ERROR, caughtError.getMessage());
+      Tracing.recordFailure(span, caughtError, Tracing.failureDescription(caughtError));
     }
 
     /** Ends the underlying span and records any applicable metrics. */
@@ -267,7 +270,8 @@ public final class Instrumentation {
           tool.getClass().getSimpleName(),
           functionArgs,
           responseEvent,
-          caughtError);
+          caughtError,
+          agent.name());
     }
 
     /**

@@ -78,7 +78,6 @@ import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Modality;
 import com.google.genai.types.Part;
 import io.opentelemetry.api.trace.Span;
-import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
@@ -660,8 +659,12 @@ public class Runner {
                                   String.format(
                                       "Session not found: %s for user %s", sessionId, userId)));
                         }))
-                    .flatMapPublisher(
-                        session -> this.runAsyncImpl(session, newMessage, runConfig, stateDelta)))
+                    .flatMapPublisher(session ->
+                        // As in Python ADK, a workflow root's span covers the whole turn.
+                        NodeRunner.traceTurn(
+                            node,
+                            session.id(),
+                            this.runAsyncImpl(session, newMessage, runConfig, stateDelta))))
             .compose(Tracing.trace("invocation"));
 
     return serializePerSession(sessionId, result);
@@ -741,8 +744,11 @@ public class Runner {
                                       "Session not found: %s for user %s", sessionId, userId)));
                         }))
                     .flatMapPublisher(session ->
-                        runResumableFromSession(
-                            session, invocationId, newMessage, runConfig, stateDelta)))
+                        NodeRunner.traceTurn(
+                            node,
+                            session.id(),
+                            runResumableFromSession(
+                                session, invocationId, newMessage, runConfig, stateDelta))))
             .compose(Tracing.trace("invocation"));
 
     // Resuming reads session events around an append, so it shares the new run's per-session turn.
@@ -826,54 +832,53 @@ public class Runner {
       RunConfig runConfig,
       @Nullable Map<String, Object> stateDelta,
       @Nullable Event pausedTask) {
-    return Flowable.defer(
-            () -> {
-              Context capturedContext = Context.current();
-              BaseAgent rootAgent = routingRoot();
-              String invocationId =
-                  pausedTask != null
-                      ? pausedTask.invocationId()
-                      : InvocationContext.newInvocationContextId(this.uuidProvider);
+    return Flowable.defer(() -> {
+          Context capturedContext = Context.current();
+          BaseAgent rootAgent = routingRoot();
+          String invocationId =
+              pausedTask != null
+                  ? pausedTask.invocationId()
+                  : InvocationContext.newInvocationContextId(this.uuidProvider);
 
-              // Eagerly merge stateDelta into session state so onUserMessageCallback() can see it.
-              // Safe: this in-memory update is ahead of time; canonical persistence still happens
-              // when userEvent is appended in runAgentForUserEvent().
-              if (stateDelta != null && !stateDelta.isEmpty()) {
-                stateDelta.forEach((key, value) -> session.state().put(key, value));
-              }
+          // Eagerly merge stateDelta into session state so onUserMessageCallback() can see it.
+          // Safe: this in-memory update is ahead of time; canonical persistence still happens
+          // when userEvent is appended in runAgentForUserEvent().
+          if (stateDelta != null && !stateDelta.isEmpty()) {
+            stateDelta.forEach((key, value) -> session.state().put(key, value));
+          }
 
-              // Create initial context
-              InvocationContext initialContext =
-                  newInvocationContextBuilder(session)
-                      .invocationId(invocationId)
-                      .runConfig(runConfig)
-                      .userContent(newMessage)
-                      .build();
+          // Create initial context
+          InvocationContext initialContext =
+              newInvocationContextBuilder(session)
+                  .invocationId(invocationId)
+                  .runConfig(runConfig)
+                  .userContent(newMessage)
+                  .build();
 
-              return this.pluginManager
-                  .onUserMessageCallback(initialContext, newMessage)
-                  .compose(Tracing.<Content>withContext(capturedContext))
-                  .defaultIfEmpty(newMessage)
-                  .flatMapPublisher(content -> {
-                    InvocationContext context =
-                        resolveNodeRootContext(session, initialContext, content);
-                    return createUserMessageEvent(
-                            session,
-                            content,
-                            context,
-                            runConfig.saveInputBlobsAsArtifacts(),
-                            stateDelta,
-                            pausedTask == null ? null : pausedTask.isolationScope().orElse(null))
-                        .flatMapPublisher(userEvent ->
-                            runAgentForUserEvent(context, session, userEvent, rootAgent)
-                                .compose(Tracing.<Event>withContext(capturedContext)));
-                  })
-                  .doOnError(throwable -> runOnRunError(initialContext, throwable));
-            })
+          return this.pluginManager
+              .onUserMessageCallback(initialContext, newMessage)
+              .compose(Tracing.<Content>withContext(capturedContext))
+              .defaultIfEmpty(newMessage)
+              .flatMapPublisher(content -> {
+                InvocationContext context =
+                    resolveNodeRootContext(session, initialContext, content);
+                return createUserMessageEvent(
+                        session,
+                        content,
+                        context,
+                        runConfig.saveInputBlobsAsArtifacts(),
+                        stateDelta,
+                        pausedTask == null ? null : pausedTask.isolationScope().orElse(null))
+                    .flatMapPublisher(userEvent ->
+                        runAgentForUserEvent(context, session, userEvent, rootAgent)
+                            .compose(Tracing.<Event>withContext(capturedContext)));
+              })
+              .doOnError(throwable -> runOnRunError(initialContext, throwable));
+        })
         .doOnError(throwable -> {
-          Span span = Span.current();
-          span.setStatus(StatusCode.ERROR, "Error in runAsync Flowable execution");
-          span.recordException(throwable);
+          // The invocation's span: a workflow root's own span records the failure itself.
+          Tracing.recordFailure(
+              NodeRunner.spanOutsideTurn(), throwable, Tracing.failureDescription(throwable));
         });
   }
 
@@ -1005,6 +1010,7 @@ public class Runner {
    */
   private Flowable<Event> runRoot(
       InvocationContext context, Function<Event, Single<Event>> processEvent) {
+    NodeRunner.setTurnInvocationId(context);
     Node root = context.node().orElse(context.agent());
     if (root instanceof BaseAgent agent && !rootOnNodePath) {
       return agent.runAsync(context).concatMapSingle(processEvent::apply);
@@ -1225,7 +1231,14 @@ public class Runner {
       }
 
       return events
-          .doOnError(throwable -> runOnRunError(initialContext, throwable))
+          .doOnError(throwable -> {
+            // On the invocation's span, as a new invocation's error is, not a workflow root's.
+            Tracing.recordFailure(
+                NodeRunner.spanOutsideTurn(capturedContext),
+                throwable,
+                Tracing.failureDescription(throwable));
+            runOnRunError(initialContext, throwable);
+          })
           .compose(Tracing.<Event>withContext(capturedContext));
     });
   }
@@ -1832,9 +1845,11 @@ public class Runner {
       return invocationContextSingle
           .flatMapPublisher(context -> runLiveWithPluginCallbacks(context, capturedContext))
           .doOnError(throwable -> {
-            Span span = Span.current();
-            span.setStatus(StatusCode.ERROR, "Error in runLive Flowable execution");
-            span.recordException(throwable);
+            // The agent's own context is current here, so name the invocation's span.
+            Tracing.recordFailure(
+                Span.fromContext(capturedContext),
+                throwable,
+                Tracing.failureDescription(throwable));
             runOnRunError(invocationContext, throwable);
           })
           .compose(Tracing.<Event>withContext(capturedContext));
