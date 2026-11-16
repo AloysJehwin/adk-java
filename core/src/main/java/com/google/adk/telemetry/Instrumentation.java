@@ -20,6 +20,7 @@ import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.events.Event;
 import com.google.adk.tools.BaseTool;
+import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
@@ -37,6 +38,7 @@ import org.slf4j.LoggerFactory;
 public final class Instrumentation {
 
   private static final Logger logger = LoggerFactory.getLogger(Instrumentation.class);
+  private static final AttributeKey<String> ERROR_TYPE = AttributeKey.stringKey("error.type");
 
   private Instrumentation() {}
 
@@ -129,6 +131,7 @@ public final class Instrumentation {
       this.caughtError = caughtError;
       span.recordException(caughtError);
       span.setStatus(StatusCode.ERROR, caughtError.getMessage());
+      span.setAttribute(ERROR_TYPE, Tracing.errorType(caughtError));
     }
 
     /** Ends the underlying span and records any applicable metrics. */
@@ -267,7 +270,8 @@ public final class Instrumentation {
           tool.getClass().getSimpleName(),
           functionArgs,
           responseEvent,
-          caughtError);
+          caughtError,
+          agent.name());
     }
 
     /**
