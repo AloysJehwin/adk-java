@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -175,7 +176,7 @@ public class SessionController {
         sessionId,
         body);
 
-    Map<String, Object> initialState = (body != null) ? body.getState() : Collections.emptyMap();
+    Map<String, Object> initialState = initialState(body);
 
     try {
       findSessionOrThrow(appName, userId, sessionId);
@@ -237,8 +238,8 @@ public class SessionController {
         userId,
         body);
 
+    Map<String, Object> initialState = initialState(body);
     try {
-      Map<String, Object> initialState = (body != null) ? body.getState() : Collections.emptyMap();
       Session createdSession =
           sessionService
               .createSession(appName, userId, new ConcurrentHashMap<>(initialState), null)
@@ -286,5 +287,14 @@ public class SessionController {
       throw new ResponseStatusException(
           HttpStatus.INTERNAL_SERVER_ERROR, "Error deleting session", e);
     }
+  }
+
+  /**
+   * The request's state less {@code app:} and {@code user:} keys, which other sessions read. They
+   * are dropped rather than refused because the dev UI imports a session by posting an exported
+   * session's whole state, shared keys included.
+   */
+  private static Map<String, Object> initialState(@Nullable SessionRequest body) {
+    return body == null ? Collections.emptyMap() : CallerState.withoutSharedKeys(body.getState());
   }
 }

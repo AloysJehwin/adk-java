@@ -18,6 +18,7 @@ package com.google.adk.web;
 
 import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.mockito.Mockito.doThrow;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -25,6 +26,7 @@ import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.web.service.RunnerService;
 import com.google.common.base.Splitter;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
@@ -49,6 +51,7 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 /** Tests what an HTTP client receives from {@code /run_sse} when the run fails. */
 @SpringBootTest(
@@ -89,6 +92,8 @@ final class AdkWebServerRunSseErrorTest {
   }
 
   @LocalServerPort private int port;
+
+  @MockitoSpyBean private RunnerService runnerService;
 
   @Test
   void runSse_runFailsAfterAnEvent_endsTheStreamWithAnErrorEvent(CapturedOutput output)
@@ -143,6 +148,26 @@ final class AdkWebServerRunSseErrorTest {
     assertThat(response.body()).doesNotContain("data:");
     assertThat(output.getAll()).contains("Session lookup failed: java.lang.NullPointerException");
     assertThat(output.getAll()).doesNotContain("userId cannot be null");
+  }
+
+  @Test
+  void runSse_setupFailsWithoutAStatus_answers500AndLogsOnlyTheType(CapturedOutput output)
+      throws Exception {
+    doThrow(new IllegalStateException("setup failed on purpose"))
+        .when(runnerService)
+        .getRunner("broken_app");
+    String sessionId = UUID.randomUUID().toString();
+
+    HttpResponse<String> response = runSse("broken_app", sessionId);
+
+    assertThat(response.statusCode()).isEqualTo(500);
+    assertThat(response.body()).doesNotContain("data:");
+    assertThat(output.getAll())
+        .contains(
+            "Setup failed for SseEmitter request for session "
+                + sessionId
+                + ": java.lang.IllegalStateException");
+    assertThat(output.getAll()).doesNotContain("setup failed on purpose");
   }
 
   /** Creates a session in {@code appName} and runs one turn in it over {@code /run_sse}. */
